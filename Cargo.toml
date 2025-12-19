@@ -9,7 +9,13 @@ authors = ["nuck"]
 name = "moo"
 path = "src/main.rs"
 
+[features]
+default = []
+gtk-gui = ["gtk4"]
+
 [dependencies]
+# GTK4 for optional GUI
+gtk4 = { version = "0.9", optional = true }
 # CLI
 clap = { version = "4", features = ["derive"] }
 
@@ -38,7 +44,10 @@ tracing = "0.1"
 signal-hook = "0.3"
 
 # Async runtime for daemon
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "macros", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "macros", "fs", "process"] }
+
+# X11 for system event watchers (workspace changes, etc.)
+x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
 
 [profile.release]
 lto = true

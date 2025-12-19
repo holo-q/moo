@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::audio::SoundSystem;
-use crate::config::socket_path;
+use crate::config::{socket_path, Config, RulesConfig};
 use crate::watchers::{self, WatcherConfig};
 
 /// Message types from clients
@@ -111,11 +111,66 @@ pub async fn run() -> Result<()> {
         handle_sighup(sighup_tx).await;
     });
 
+    // Load config for semantic rules
+    // This is separate from the audio thread's config to allow rules checking at watcher level
+    let sfx_config = match Config::load() {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            warn!(error = %e, "Failed to load config for semantic rules, using simple watchers");
+            Arc::new(Config {
+                meta: crate::config::Meta {
+                    default_profile: "rhythmic".to_string(),
+                    sounds_dir: std::path::PathBuf::new(),
+                    dedupe_window_ms: 50,
+                },
+                sounds: std::collections::HashMap::new(),
+                kitty: None,
+                profiles: std::collections::HashMap::new(),
+                rules: Default::default(),
+            })
+        }
+    };
+
+    // Load class aliases from rules.toml
+    let rules_config = match RulesConfig::load() {
+        Ok(r) => {
+            info!(
+                class_sets = r.classes.len(),
+                "Loaded rules.toml class aliases"
+            );
+            Arc::new(r)
+        }
+        Err(e) => {
+            warn!(error = %e, "Failed to load rules.toml, using empty rules");
+            Arc::new(RulesConfig::default())
+        }
+    };
+
     // Start system event watchers (workspace changes, etc.)
     // Watchers send event names that get forwarded to the audio thread
+    // Uses semantic watchers when rules are defined, otherwise simple watchers
     let (watcher_tx, mut watcher_rx) = mpsc::unbounded_channel::<String>();
     let watcher_config = WatcherConfig::new();
-    watchers::start_watchers(watcher_config, watcher_tx);
+
+    if sfx_config.has_semantic_rules() || !rules_config.classes.is_empty() {
+        info!(
+            has_workspace_rules = sfx_config.rules.workspace.to_empty.is_some()
+                || sfx_config.rules.workspace.to_populated.is_some()
+                || !sfx_config.rules.workspace.class_rules.is_empty(),
+            has_focus_rules = sfx_config.rules.window_focus.default.is_some()
+                || !sfx_config.rules.window_focus.class_rules.is_empty(),
+            "Using semantic watchers with rules"
+        );
+        watchers::start_semantic_watchers(
+            watcher_config,
+            sfx_config.clone(),
+            rules_config.clone(),
+            watcher_tx,
+        );
+    } else {
+        info!("Using simple watchers (no rules defined)");
+        watchers::start_watchers(watcher_config, watcher_tx);
+    }
 
     // Forward watcher events to audio thread
     let watcher_audio_tx = audio_tx.clone();

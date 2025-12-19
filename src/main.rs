@@ -21,6 +21,8 @@
 //!   moo preview <sound>    Preview a sound by name
 //!   moo sounds             List all available sounds
 //!
+//!   moo gui                Open configuration GUI (requires gtk-gui feature)
+//!
 //! Config: ~/Workspace/sfx.toml
 //! Socket: $XDG_RUNTIME_DIR/moo.sock
 //! Logs: journalctl -t moo -f
@@ -29,6 +31,10 @@ mod audio;
 mod client;
 mod config;
 mod daemon;
+mod watchers;
+
+#[cfg(feature = "gtk-gui")]
+mod gui;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -97,6 +103,10 @@ enum Commands {
 
     /// List all available sounds
     Sounds,
+
+    /// Open configuration GUI
+    #[cfg(feature = "gtk-gui")]
+    Gui,
 }
 
 #[tokio::main]
@@ -104,7 +114,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Initialize logging
-    spaceship_std::logging::init_simple("moo", &cli.logging);
+    spaceship_std::init_logging!("moo", &cli.logging);
 
     // Handle bare event names (e.g., "moo clipboard_copy")
     if cli.command.is_none() && !cli.event.is_empty() {
@@ -122,6 +132,8 @@ async fn main() -> Result<()> {
         Some(Commands::Profiles) => cmd_profiles(),
         Some(Commands::Preview { sound }) => cmd_preview(&sound),
         Some(Commands::Sounds) => cmd_sounds(),
+        #[cfg(feature = "gtk-gui")]
+        Some(Commands::Gui) => gui::run(),
         None => {
             // No command and no event - show help
             println!("moo - Sub-3ms audio feedback daemon\n");
@@ -137,7 +149,8 @@ async fn main() -> Result<()> {
             println!("  moo profile --list     List events in current profile");
             println!("  moo profiles           List all available profiles\n");
             println!("  moo preview <sound>    Preview a sound by name");
-            println!("  moo sounds             List all available sounds");
+            println!("  moo sounds             List all available sounds\n");
+            println!("  moo gui                Open configuration GUI (requires gtk-gui feature)");
             Ok(())
         }
     }
