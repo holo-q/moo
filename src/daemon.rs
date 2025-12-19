@@ -25,6 +25,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::audio::SoundSystem;
 use crate::config::socket_path;
+use crate::watchers::{self, WatcherConfig};
 
 /// Message types from clients
 #[derive(Debug)]
@@ -108,6 +109,25 @@ pub async fn run() -> Result<()> {
     let sighup_tx = audio_tx.clone();
     tokio::spawn(async move {
         handle_sighup(sighup_tx).await;
+    });
+
+    // Start system event watchers (workspace changes, etc.)
+    // Watchers send event names that get forwarded to the audio thread
+    let (watcher_tx, mut watcher_rx) = mpsc::unbounded_channel::<String>();
+    let watcher_config = WatcherConfig::new();
+    watchers::start_watchers(watcher_config, watcher_tx);
+
+    // Forward watcher events to audio thread
+    let watcher_audio_tx = audio_tx.clone();
+    let watcher_stats = Arc::clone(&stats);
+    tokio::spawn(async move {
+        while let Some(event) = watcher_rx.recv().await {
+            watcher_stats.events_handled.fetch_add(1, Ordering::Relaxed);
+            if watcher_audio_tx.send(AudioCommand::TriggerEvent(event)).is_err() {
+                warn!("Audio channel closed, stopping watcher forwarder");
+                break;
+            }
+        }
     });
 
     // Spawn audio thread (runs on std thread, not tokio, to own the OutputStream)
@@ -209,7 +229,7 @@ fn audio_thread(
                         stats.sounds_played.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(false) => {
-                        debug!(event = %event, "Event not mapped");
+                        // Logging handled in trigger() with helpful hints
                     }
                     Err(e) => {
                         warn!(event = %event, error = %e, "Playback failed");

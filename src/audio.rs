@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, EventMapping, FloatOrRange, SoundDef};
@@ -225,6 +226,9 @@ pub struct SoundSystem {
     pub config: Config,
     pub bank: SoundBank,
     pub engine: AudioEngine,
+    /// Track recent sound plays for deduplication
+    /// Key: sound name, Value: last play time
+    recent_sounds: HashMap<String, Instant>,
 }
 
 impl SoundSystem {
@@ -235,12 +239,14 @@ impl SoundSystem {
         let engine = AudioEngine::new()?;
 
         let profile = config.current_profile_name();
-        info!(profile = %profile, "Sound system ready");
+        let dedupe_ms = config.meta.dedupe_window_ms;
+        info!(profile = %profile, dedupe_ms, "Sound system ready");
 
         Ok(SoundSystem {
             config,
             bank,
             engine,
+            recent_sounds: HashMap::new(),
         })
     }
 
@@ -255,7 +261,9 @@ impl SoundSystem {
     }
 
     /// Trigger an event - plays the mapped sound for the current profile
-    pub fn trigger(&self, event: &str) -> Result<bool> {
+    ///
+    /// Returns Ok(true) if sound played, Ok(false) if skipped (unmapped or deduped)
+    pub fn trigger(&mut self, event: &str) -> Result<bool> {
         let profile = match self.config.current_profile() {
             Some(p) => p,
             None => {
@@ -267,12 +275,35 @@ impl SoundSystem {
         let mapping = match profile.get(event) {
             Some(m) => m,
             None => {
-                debug!(event = %event, "Event not mapped in current profile");
+                // Check if user sent a sound name instead of an event name
+                if self.bank.get(event).is_some() {
+                    warn!(
+                        event = %event,
+                        "Event not mapped - but '{}' is a sound name. Use: moo raw {}",
+                        event, event
+                    );
+                } else {
+                    debug!(event = %event, "Event not mapped in current profile");
+                }
                 return Ok(false);
             }
         };
 
         let sound_name = mapping.sound_name();
+
+        // Sound-level deduplication: suppress if same sound played within window
+        let dedupe_ms = self.config.meta.dedupe_window_ms;
+        if dedupe_ms > 0 {
+            let now = Instant::now();
+            if let Some(last_played) = self.recent_sounds.get(sound_name) {
+                if last_played.elapsed() < Duration::from_millis(dedupe_ms) {
+                    debug!(event = %event, sound = %sound_name, "Suppressed (dedupe)");
+                    return Ok(false);
+                }
+            }
+            self.recent_sounds.insert(sound_name.to_string(), now);
+        }
+
         let sound = match self.bank.get(sound_name) {
             Some(s) => s,
             None => {
