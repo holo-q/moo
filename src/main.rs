@@ -366,24 +366,31 @@ fn cmd_ls() -> Result<()> {
         }
     }
 
-    // Sort and display with profile membership
+    // Sort events and get max width for alignment
     let mut events: Vec<_> = all_events.into_iter().collect();
     events.sort();
+    let max_event_len = events.iter().map(|e| e.len()).max().unwrap_or(0);
+
+    // Sort profile names for consistent ordering (current profile first)
+    let mut profile_names: Vec<_> = config.profiles.keys().collect();
+    profile_names.sort_by(|a, b| {
+        if *a == &current_profile { std::cmp::Ordering::Less }
+        else if *b == &current_profile { std::cmp::Ordering::Greater }
+        else { a.cmp(b) }
+    });
 
     for event in &events {
-        // Find which profiles have this event and what sound they map to
-        let mut mappings: Vec<String> = Vec::new();
-        for (profile_name, profile_events) in &config.profiles {
-            if let Some(mapping) = profile_events.get(*event) {
-                let marker = if profile_name == &current_profile { "●" } else { "○" };
-                mappings.push(format!("{}{} → {}", marker, profile_name, mapping.sound_name()));
-            }
-        }
-        mappings.sort();
-        println!("  {}", event);
-        for mapping in mappings {
-            println!("    {}", mapping);
-        }
+        // Build inline mappings: ●rhythmic:confirm ○immersive:confirm
+        let mappings: Vec<String> = profile_names.iter().filter_map(|profile_name| {
+            config.profiles.get(*profile_name).and_then(|profile_events| {
+                profile_events.get(*event).map(|mapping| {
+                    let marker = if *profile_name == &current_profile { "●" } else { "○" };
+                    format!("{}{}:{}", marker, profile_name, mapping.sound_name())
+                })
+            })
+        }).collect();
+
+        println!("  {:width$}  {}", event, mappings.join("  "), width = max_event_len);
     }
     println!("\n  {} events across {} profiles", events.len(), config.profiles.len());
 
