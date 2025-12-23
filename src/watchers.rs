@@ -12,7 +12,7 @@
 //!   - Queries WM_CLASS for window class detection
 //!   - Fires class-specific or empty/populated events based on rules
 
-use crate::config::{Config, RulesConfig, WorkspaceEvent, WindowFocusEvent};
+use crate::config::{ClassMatcher, Config, WindowFocusEvent, WorkspaceEvent};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn, trace};
@@ -94,7 +94,7 @@ pub fn start_watchers(
 pub fn start_semantic_watchers(
     config: WatcherConfig,
     sfx_config: Arc<Config>,
-    rules_config: Arc<RulesConfig>,
+    class_matcher: Arc<ClassMatcher>,
     event_tx: mpsc::UnboundedSender<String>,
 ) {
     if config.workspace || config.window_focus {
@@ -106,7 +106,7 @@ pub fn start_semantic_watchers(
         );
         let tx = event_tx.clone();
         tokio::spawn(async move {
-            if let Err(e) = x11_semantic_property_watcher(tx, config, sfx_config, rules_config).await {
+            if let Err(e) = x11_semantic_property_watcher(tx, config, sfx_config, class_matcher).await {
                 error!(error = %e, "X11 semantic property watcher failed");
             }
         });
@@ -120,27 +120,105 @@ pub fn start_semantic_watchers(
 ///   - _NET_ACTIVE_WINDOW: window focus changes
 ///
 /// Single connection, single event loop - more efficient than separate watchers.
+/// Includes retry logic for robustness during startup.
 async fn x11_property_watcher(
     event_tx: mpsc::UnboundedSender<String>,
     config: WatcherConfig,
 ) -> anyhow::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        x11_property_watcher_blocking(event_tx, config)
-    })
-    .await?
+    const MAX_RETRIES: u32 = 5;
+    let mut attempt = 0;
+
+    loop {
+        let tx = event_tx.clone();
+        let cfg = config.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            x11_property_watcher_blocking(tx, cfg)
+        })
+        .await?;
+
+        match result {
+            Ok(()) => {
+                info!("X11 simple watcher exited cleanly");
+                break Ok(());
+            }
+            Err(e) => {
+                attempt += 1;
+                if attempt > MAX_RETRIES {
+                    error!(
+                        error = %e,
+                        attempts = attempt,
+                        "X11 simple watcher failed after max retries"
+                    );
+                    break Err(e);
+                }
+
+                let delay_secs = 1u64 << (attempt - 1);
+                warn!(
+                    error = %e,
+                    attempt = attempt,
+                    retry_in_secs = delay_secs,
+                    "X11 simple watcher failed, will retry"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            }
+        }
+    }
 }
 
 /// Semantic X11 property watcher with rule-based event resolution
+///
+/// Includes retry logic: if X11 connection fails, retries up to 5 times
+/// with exponential backoff (1s, 2s, 4s, 8s, 16s). This handles cases where
+/// moo starts before X11 is fully ready.
 async fn x11_semantic_property_watcher(
     event_tx: mpsc::UnboundedSender<String>,
     config: WatcherConfig,
     sfx_config: Arc<Config>,
-    rules_config: Arc<RulesConfig>,
+    class_matcher: Arc<ClassMatcher>,
 ) -> anyhow::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        x11_semantic_property_watcher_blocking(event_tx, config, sfx_config, rules_config)
-    })
-    .await?
+    const MAX_RETRIES: u32 = 5;
+    let mut attempt = 0;
+
+    loop {
+        let tx = event_tx.clone();
+        let cfg = config.clone();
+        let sfx = sfx_config.clone();
+        let matcher = class_matcher.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            x11_semantic_property_watcher_blocking(tx, cfg, sfx, matcher)
+        })
+        .await?;
+
+        match result {
+            Ok(()) => {
+                // Clean exit (channel closed) - don't retry
+                info!("X11 watcher exited cleanly");
+                break Ok(());
+            }
+            Err(e) => {
+                attempt += 1;
+                if attempt > MAX_RETRIES {
+                    error!(
+                        error = %e,
+                        attempts = attempt,
+                        "X11 watcher failed after max retries, giving up"
+                    );
+                    break Err(e);
+                }
+
+                let delay_secs = 1u64 << (attempt - 1); // 1, 2, 4, 8, 16
+                warn!(
+                    error = %e,
+                    attempt = attempt,
+                    retry_in_secs = delay_secs,
+                    "X11 watcher failed, will retry"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            }
+        }
+    }
 }
 
 /// Blocking implementation of X11 property watcher (simple mode)
@@ -264,7 +342,7 @@ fn x11_semantic_property_watcher_blocking(
     event_tx: mpsc::UnboundedSender<String>,
     config: WatcherConfig,
     sfx_config: Arc<Config>,
-    rules_config: Arc<RulesConfig>,
+    class_matcher: Arc<ClassMatcher>,
 ) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
@@ -293,6 +371,9 @@ fn x11_semantic_property_watcher_blocking(
     // Track current values to avoid duplicate events
     let mut current_desktop: Option<u32> = None;
     let mut current_window: Option<u32> = None;
+    // Track window class/alias for same-class suppression
+    let mut current_window_class: Option<String> = None;
+    let mut current_window_alias: Option<String> = None;
 
     // Debounce: suppress window_focus if workspace_switch just fired
     let mut last_workspace_switch: Option<Instant> = None;
@@ -347,7 +428,7 @@ fn x11_semantic_property_watcher_blocking(
                     let (event_type, mapping) = sfx_config.resolve_workspace_event(
                         &ws_state.visible_classes,
                         ws_state.is_obscured(),
-                        &rules_config,
+                        &class_matcher,
                     );
 
                     // Build event name
@@ -392,12 +473,45 @@ fn x11_semantic_property_watcher_blocking(
                                 // Get window class for the focused window
                                 let wm_class = get_window_class(&conn, window, atoms.wm_class);
 
+                                // Resolve alias for class-based matching
+                                let alias = wm_class.as_deref()
+                                    .and_then(|c| class_matcher.match_class(c))
+                                    .map(|s| s.to_string());
+
+                                // Check same-class/alias suppression (compare to PREVIOUS class)
+                                let prev_class = current_window_class.clone();
+                                let prev_alias = current_window_alias.clone();
+
+                                let suppress = {
+                                    let same_alias = sfx_config.rules.window_focus.suppress_same_alias
+                                        && alias.is_some()
+                                        && alias == prev_alias;
+                                    let same_class = sfx_config.rules.window_focus.suppress_same_class
+                                        && wm_class.is_some()
+                                        && wm_class == prev_class;
+                                    same_alias || same_class
+                                };
+
+                                // Update tracking state
+                                current_window_class = wm_class.clone();
+                                current_window_alias = alias;
+
+                                if suppress {
+                                    trace!(
+                                        window = window,
+                                        class = ?wm_class,
+                                        prev_class = ?prev_class,
+                                        "Suppressed focus event (same class/alias)"
+                                    );
+                                    continue;
+                                }
+
                                 trace!(window = window, class = ?wm_class, "Window focus");
 
                                 // Resolve which event to fire
-                                let (event_type, mapping) = sfx_config.resolve_window_focus_event(
+                                let (event_type, _mapping) = sfx_config.resolve_window_focus_event(
                                     wm_class.as_deref(),
-                                    &rules_config,
+                                    &class_matcher,
                                 );
 
                                 // Build event name

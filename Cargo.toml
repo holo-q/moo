@@ -30,6 +30,10 @@ toml = "0.8"
 anyhow = "1"
 thiserror = "1"
 
+# Terminal output - zero-allocation colors + modern tables
+owo-colors = "4"
+tabled = { version = "0.17", features = ["derive"] }
+
 # Paths
 dirs = "5"
 
@@ -44,7 +48,7 @@ tracing = "0.1"
 signal-hook = "0.3"
 
 # Async runtime for daemon
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "macros", "fs", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "macros", "fs", "process", "time"] }
 
 # X11 for system event watchers (workspace changes, etc.)
 x11rb = { version = "0.13", features = ["allow-unsafe-code"] }

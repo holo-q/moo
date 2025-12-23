@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::audio::SoundSystem;
-use crate::config::{socket_path, Config, RulesConfig};
+use crate::config::{socket_path, ClassMatcher, Config};
 use crate::watchers::{self, WatcherConfig};
 
 /// Message types from clients
@@ -131,18 +131,18 @@ pub async fn run() -> Result<()> {
         }
     };
 
-    // Load class aliases from rules.toml
-    let rules_config = match RulesConfig::load() {
-        Ok(r) => {
+    // Load class aliases from rules.toml (or embedded defaults via spaceship-std)
+    let class_matcher = match ClassMatcher::load() {
+        Ok(m) => {
             info!(
-                class_sets = r.classes.len(),
-                "Loaded rules.toml class aliases"
+                aliases = m.aliases().count(),
+                "Loaded class aliases"
             );
-            Arc::new(r)
+            Arc::new(m)
         }
         Err(e) => {
-            warn!(error = %e, "Failed to load rules.toml, using empty rules");
-            Arc::new(RulesConfig::default())
+            warn!(error = %e, "Failed to load rules.toml, using embedded defaults");
+            Arc::new(ClassMatcher::defaults())
         }
     };
 
@@ -152,7 +152,8 @@ pub async fn run() -> Result<()> {
     let (watcher_tx, mut watcher_rx) = mpsc::unbounded_channel::<String>();
     let watcher_config = WatcherConfig::new();
 
-    if sfx_config.has_semantic_rules() || !rules_config.classes.is_empty() {
+    // Always use semantic watchers now that we have embedded default aliases
+    if sfx_config.has_semantic_rules() || class_matcher.aliases().count() > 0 {
         info!(
             has_workspace_rules = sfx_config.rules.workspace.to_empty.is_some()
                 || sfx_config.rules.workspace.to_populated.is_some()
@@ -164,7 +165,7 @@ pub async fn run() -> Result<()> {
         watchers::start_semantic_watchers(
             watcher_config,
             sfx_config.clone(),
-            rules_config.clone(),
+            class_matcher.clone(),
             watcher_tx,
         );
     } else {

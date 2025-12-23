@@ -313,7 +313,9 @@ fn cmd_sounds() -> Result<()> {
 
 /// List all events and sound assets
 fn cmd_ls() -> Result<()> {
+    use owo_colors::OwoColorize;
     use std::collections::HashSet;
+    use tabled::{Table, Tabled, settings::{Style, Padding, Alignment, Modify, object::Columns}};
 
     let config = Config::load()?;
     let current_profile = config.current_profile_name();
@@ -321,11 +323,22 @@ fn cmd_ls() -> Result<()> {
     // ═══════════════════════════════════════════════════════════════════════════
     // Sound Assets
     // ═══════════════════════════════════════════════════════════════════════════
-    println!("═══ Sound Assets ═══\n");
+    println!("{}\n", "Sound Assets".cyan().bold());
+
+    #[derive(Tabled)]
+    struct SoundRow {
+        #[tabled(rename = "")]
+        name: String,
+        #[tabled(rename = "")]
+        file: String,
+        #[tabled(rename = "")]
+        props: String,
+    }
+
     let mut sounds: Vec<_> = config.sounds.iter().collect();
     sounds.sort_by_key(|(k, _)| *k);
 
-    for (name, def) in &sounds {
+    let sound_rows: Vec<SoundRow> = sounds.iter().map(|(name, def)| {
         let props = match def {
             config::SoundDef::Simple(_) => String::new(),
             config::SoundDef::Full { volume, pitch, lpf, hpf, .. } => {
@@ -342,21 +355,27 @@ fn cmd_ls() -> Result<()> {
                 if let Some(h) = hpf {
                     parts.push(format!("hpf:{}Hz", h));
                 }
-                if parts.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", parts.join(", "))
-                }
+                parts.join(" ")
             }
         };
-        println!("  {} → {}{}", name, def.file(), props);
-    }
-    println!("\n  {} sounds", sounds.len());
+        SoundRow {
+            name: format!("{}", name.green()),
+            file: def.file().dimmed().to_string(),
+            props: props.yellow().to_string(),
+        }
+    }).collect();
+
+    let table = Table::new(&sound_rows)
+        .with(Style::blank())
+        .with(Padding::new(0, 2, 0, 0))
+        .to_string();
+    println!("{}", table);
+    println!("{}\n", format!("{} sounds", sounds.len()).dimmed());
 
     // ═══════════════════════════════════════════════════════════════════════════
     // Events (across all profiles)
     // ═══════════════════════════════════════════════════════════════════════════
-    println!("\n═══ Events ═══\n");
+    println!("{}\n", "Events".cyan().bold());
 
     // Collect all unique events across all profiles
     let mut all_events: HashSet<&str> = HashSet::new();
@@ -366,10 +385,8 @@ fn cmd_ls() -> Result<()> {
         }
     }
 
-    // Sort events and get max width for alignment
     let mut events: Vec<_> = all_events.into_iter().collect();
     events.sort();
-    let max_event_len = events.iter().map(|e| e.len()).max().unwrap_or(0);
 
     // Sort profile names for consistent ordering (current profile first)
     let mut profile_names: Vec<_> = config.profiles.keys().collect();
@@ -379,69 +396,130 @@ fn cmd_ls() -> Result<()> {
         else { a.cmp(b) }
     });
 
-    for event in &events {
-        // Build inline mappings: ●rhythmic:confirm ○immersive:confirm
+    #[derive(Tabled)]
+    struct EventRow {
+        #[tabled(rename = "")]
+        event: String,
+        #[tabled(rename = "")]
+        mappings: String,
+    }
+
+    let event_rows: Vec<EventRow> = events.iter().map(|event| {
         let mappings: Vec<String> = profile_names.iter().filter_map(|profile_name| {
             config.profiles.get(*profile_name).and_then(|profile_events| {
                 profile_events.get(*event).map(|mapping| {
-                    let marker = if *profile_name == &current_profile { "●" } else { "○" };
-                    format!("{}{}:{}", marker, profile_name, mapping.sound_name())
+                    if *profile_name == &current_profile {
+                        format!("{}:{}", profile_name.green(), mapping.sound_name().bright_white())
+                    } else {
+                        format!("{}:{}", profile_name.dimmed(), mapping.sound_name().dimmed())
+                    }
                 })
             })
         }).collect();
 
-        println!("  {:width$}  {}", event, mappings.join("  "), width = max_event_len);
-    }
-    println!("\n  {} events across {} profiles", events.len(), config.profiles.len());
+        EventRow {
+            event: event.yellow().to_string(),
+            mappings: mappings.join("  "),
+        }
+    }).collect();
+
+    let table = Table::new(&event_rows)
+        .with(Style::blank())
+        .with(Padding::new(0, 2, 0, 0))
+        .with(Modify::new(Columns::first()).with(Alignment::left()))
+        .to_string();
+    println!("{}", table);
+    println!("{}\n", format!("{} events across {} profiles", events.len(), config.profiles.len()).dimmed());
 
     // ═══════════════════════════════════════════════════════════════════════════
     // Semantic Rules
     // ═══════════════════════════════════════════════════════════════════════════
     if config.has_semantic_rules() {
-        println!("\n═══ Semantic Rules ═══\n");
+        println!("{}\n", "Semantic Rules".cyan().bold());
+
+        #[derive(Tabled)]
+        struct RuleRow {
+            #[tabled(rename = "")]
+            context: String,
+            #[tabled(rename = "")]
+            trigger: String,
+            #[tabled(rename = "")]
+            sound: String,
+        }
+
+        let mut rule_rows: Vec<RuleRow> = Vec::new();
 
         // Workspace rules
         let ws = &config.rules.workspace;
-        if ws.to_empty.is_some() || ws.to_obscured.is_some() || ws.to_populated.is_some() || !ws.class_rules.is_empty() {
-            println!("  Workspace:");
-            if let Some(ref m) = ws.to_empty {
-                println!("    empty → {}", m.sound_name());
-            }
-            if let Some(ref m) = ws.to_obscured {
-                println!("    obscured → {}", m.sound_name());
-            }
-            if let Some(ref m) = ws.to_populated {
-                println!("    populated → {}", m.sound_name());
-            }
-            let mut class_rules: Vec<_> = ws.class_rules.iter().collect();
-            class_rules.sort_by_key(|(k, _)| *k);
-            for (alias, mapping) in class_rules {
-                println!("    {} → {}", alias, mapping.sound_name());
-            }
+        if let Some(ref m) = ws.to_empty {
+            rule_rows.push(RuleRow {
+                context: "workspace".dimmed().to_string(),
+                trigger: "empty".magenta().to_string(),
+                sound: m.sound_name().to_string(),
+            });
+        }
+        if let Some(ref m) = ws.to_obscured {
+            rule_rows.push(RuleRow {
+                context: "workspace".dimmed().to_string(),
+                trigger: "obscured".magenta().to_string(),
+                sound: m.sound_name().to_string(),
+            });
+        }
+        if let Some(ref m) = ws.to_populated {
+            rule_rows.push(RuleRow {
+                context: "workspace".dimmed().to_string(),
+                trigger: "populated".magenta().to_string(),
+                sound: m.sound_name().to_string(),
+            });
+        }
+        let mut class_rules: Vec<_> = ws.class_rules.iter().collect();
+        class_rules.sort_by_key(|(k, _)| *k);
+        for (alias, mapping) in class_rules {
+            rule_rows.push(RuleRow {
+                context: "workspace".dimmed().to_string(),
+                trigger: alias.blue().to_string(),
+                sound: mapping.sound_name().to_string(),
+            });
         }
 
         // Window focus rules
         let wf = &config.rules.window_focus;
-        if wf.default.is_some() || !wf.class_rules.is_empty() {
-            println!("  Window Focus:");
-            if let Some(ref m) = wf.default {
-                println!("    default → {}", m.sound_name());
-            }
-            if wf.suppress_same_class {
-                println!("    (suppress same class)");
-            }
-            if wf.suppress_same_alias {
-                println!("    (suppress same alias)");
-            }
-            let mut class_rules: Vec<_> = wf.class_rules.iter().collect();
-            class_rules.sort_by_key(|(k, _)| *k);
-            for (alias, mapping) in class_rules {
-                println!("    {} → {}", alias, mapping.sound_name());
-            }
+        if let Some(ref m) = wf.default {
+            rule_rows.push(RuleRow {
+                context: "focus".dimmed().to_string(),
+                trigger: "default".magenta().to_string(),
+                sound: m.sound_name().to_string(),
+            });
         }
+        let mut class_rules: Vec<_> = wf.class_rules.iter().collect();
+        class_rules.sort_by_key(|(k, _)| *k);
+        for (alias, mapping) in class_rules {
+            rule_rows.push(RuleRow {
+                context: "focus".dimmed().to_string(),
+                trigger: alias.blue().to_string(),
+                sound: mapping.sound_name().to_string(),
+            });
+        }
+
+        if !rule_rows.is_empty() {
+            let table = Table::new(&rule_rows)
+                .with(Style::blank())
+                .with(Padding::new(0, 2, 0, 0))
+                .to_string();
+            println!("{}", table);
+        }
+
+        // Suppression flags
+        if wf.suppress_same_class || wf.suppress_same_alias {
+            let mut flags = Vec::new();
+            if wf.suppress_same_class { flags.push("same-class"); }
+            if wf.suppress_same_alias { flags.push("same-alias"); }
+            println!("{}", format!("focus suppression: {}", flags.join(", ")).dimmed());
+        }
+        println!();
     }
 
-    println!("\n  Current profile: {}", current_profile);
+    println!("profile {} {}", "●".green(), current_profile.green().bold());
     Ok(())
 }
 

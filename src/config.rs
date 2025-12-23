@@ -25,13 +25,6 @@ pub fn sfx_toml_path() -> PathBuf {
         .join("Workspace/sfx.toml")
 }
 
-/// Path to rules.toml - window class aliases for semantic navigation
-pub fn rules_toml_path() -> PathBuf {
-    dirs::home_dir()
-        .expect("HOME not set")
-        .join("Workspace/rules.toml")
-}
-
 /// Profile cache path - persists active profile across sessions
 /// MUST match rofi-sfx's profile-cache path
 pub fn profile_cache_path() -> PathBuf {
@@ -248,62 +241,11 @@ impl EventMapping {
 // - Workspace population (empty vs populated)
 // - Window classes present on workspace
 //
-// Class aliases are defined in rules.toml, rules are defined in sfx.toml [rules]
+// Class aliases are defined in rules.toml (or embedded defaults via spaceship-std)
+// Sound rules are defined in sfx.toml [rules] section
 
-/// Rules configuration from rules.toml - window class aliases
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct RulesConfig {
-    #[serde(default)]
-    pub meta: RulesMeta,
-    /// Class set aliases: name -> list of window class patterns
-    #[serde(default)]
-    pub classes: HashMap<String, Vec<String>>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct RulesMeta {
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub description: String,
-}
-
-impl RulesConfig {
-    /// Load rules from rules.toml
-    pub fn load() -> Result<Self> {
-        let path = rules_toml_path();
-        if !path.exists() {
-            tracing::debug!("rules.toml not found, using empty rules");
-            return Ok(Self::default());
-        }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        let config: RulesConfig = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse {}", path.display()))?;
-        Ok(config)
-    }
-
-    /// Check if a window class matches any alias
-    ///
-    /// Returns the alias name if matched, None otherwise.
-    /// Matching is case-insensitive and supports substring matching.
-    pub fn match_class(&self, wm_class: &str) -> Option<&str> {
-        let wm_class_lower = wm_class.to_lowercase();
-        for (alias, patterns) in &self.classes {
-            for pattern in patterns {
-                if wm_class_lower.contains(&pattern.to_lowercase()) {
-                    return Some(alias);
-                }
-            }
-        }
-        None
-    }
-
-    /// Get all classes that match a given alias
-    pub fn get_alias(&self, alias: &str) -> Option<&Vec<String>> {
-        self.classes.get(alias)
-    }
-}
+// Re-export ClassMatcher from spaceship-std for convenience
+pub use spaceship_std::rules::ClassMatcher;
 
 /// Workspace rules from sfx.toml [rules.workspace] section
 ///
@@ -338,6 +280,14 @@ pub struct WindowFocusRules {
     /// Class-specific focus sounds
     #[serde(default, rename = "class")]
     pub class_rules: HashMap<String, EventMapping>,
+    /// Suppress focus sound when switching between windows of same WM_CLASS
+    /// e.g., Firefox → Firefox won't play
+    #[serde(default)]
+    pub suppress_same_class: bool,
+    /// Suppress focus sound when switching between windows of same alias
+    /// e.g., Firefox → Chrome won't play (both are "browsers")
+    #[serde(default)]
+    pub suppress_same_alias: bool,
 }
 
 /// Top-level rules section in sfx.toml
@@ -478,14 +428,14 @@ impl Config {
     /// # Arguments
     /// * `window_classes` - Classes of visible (non-minimized) windows on workspace
     /// * `all_minimized` - True if workspace has windows but they're all minimized (the fog)
-    /// * `rules_config` - Class alias definitions
+    /// * `class_matcher` - Class alias matcher (from spaceship-std)
     ///
     /// Priority: empty > obscured > class_match > populated > default
     pub fn resolve_workspace_event(
         &self,
         window_classes: &[String],
         all_minimized: bool,
-        rules_config: &RulesConfig,
+        class_matcher: &ClassMatcher,
     ) -> (WorkspaceEvent, Option<&EventMapping>) {
         let rules = &self.rules.workspace;
 
@@ -505,7 +455,7 @@ impl Config {
 
         // Check for class-specific matches (first match wins)
         for wm_class in window_classes {
-            if let Some(alias) = rules_config.match_class(wm_class) {
+            if let Some(alias) = class_matcher.match_class(wm_class) {
                 if let Some(mapping) = rules.class_rules.get(alias) {
                     return (WorkspaceEvent::ClassMatch(alias.to_string()), Some(mapping));
                 }
@@ -529,13 +479,13 @@ impl Config {
     pub fn resolve_window_focus_event(
         &self,
         wm_class: Option<&str>,
-        rules_config: &RulesConfig,
+        class_matcher: &ClassMatcher,
     ) -> (WindowFocusEvent, Option<&EventMapping>) {
         let rules = &self.rules.window_focus;
 
         // Check for class-specific match
         if let Some(class) = wm_class {
-            if let Some(alias) = rules_config.match_class(class) {
+            if let Some(alias) = class_matcher.match_class(class) {
                 if let Some(mapping) = rules.class_rules.get(alias) {
                     return (WindowFocusEvent::ClassMatch(alias.to_string()), Some(mapping));
                 }
