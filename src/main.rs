@@ -18,6 +18,7 @@
 //!   moo profile --list     List events in current profile
 //!   moo profiles           List all available profiles
 //!
+//!   moo ls                 List all events and sound assets
 //!   moo preview <sound>    Preview a sound by name
 //!   moo sounds             List all available sounds
 //!
@@ -104,6 +105,9 @@ enum Commands {
     /// List all available sounds
     Sounds,
 
+    /// List all events and sound assets
+    Ls,
+
     /// Open configuration GUI
     #[cfg(feature = "gtk-gui")]
     Gui,
@@ -132,6 +136,7 @@ async fn main() -> Result<()> {
         Some(Commands::Profiles) => cmd_profiles(),
         Some(Commands::Preview { sound }) => cmd_preview(&sound),
         Some(Commands::Sounds) => cmd_sounds(),
+        Some(Commands::Ls) => cmd_ls(),
         #[cfg(feature = "gtk-gui")]
         Some(Commands::Gui) => gui::run(),
         None => {
@@ -148,6 +153,7 @@ async fn main() -> Result<()> {
             println!("  moo profile <name>     Switch to profile");
             println!("  moo profile --list     List events in current profile");
             println!("  moo profiles           List all available profiles\n");
+            println!("  moo ls                 List all events and sound assets");
             println!("  moo preview <sound>    Preview a sound by name");
             println!("  moo sounds             List all available sounds\n");
             println!("  moo gui                Open configuration GUI (requires gtk-gui feature)");
@@ -303,4 +309,139 @@ fn cmd_sounds() -> Result<()> {
         println!("  {} → {}", name, def.file());
     }
     Ok(())
+}
+
+/// List all events and sound assets
+fn cmd_ls() -> Result<()> {
+    use std::collections::HashSet;
+
+    let config = Config::load()?;
+    let current_profile = config.current_profile_name();
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Sound Assets
+    // ═══════════════════════════════════════════════════════════════════════════
+    println!("═══ Sound Assets ═══\n");
+    let mut sounds: Vec<_> = config.sounds.iter().collect();
+    sounds.sort_by_key(|(k, _)| *k);
+
+    for (name, def) in &sounds {
+        let props = match def {
+            config::SoundDef::Simple(_) => String::new(),
+            config::SoundDef::Full { volume, pitch, lpf, hpf, .. } => {
+                let mut parts = Vec::new();
+                if let Some(v) = volume {
+                    parts.push(format!("vol:{}", format_float_or_range(v)));
+                }
+                if let Some(p) = pitch {
+                    parts.push(format!("pitch:{}", format_float_or_range(p)));
+                }
+                if let Some(l) = lpf {
+                    parts.push(format!("lpf:{}Hz", l));
+                }
+                if let Some(h) = hpf {
+                    parts.push(format!("hpf:{}Hz", h));
+                }
+                if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", parts.join(", "))
+                }
+            }
+        };
+        println!("  {} → {}{}", name, def.file(), props);
+    }
+    println!("\n  {} sounds", sounds.len());
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Events (across all profiles)
+    // ═══════════════════════════════════════════════════════════════════════════
+    println!("\n═══ Events ═══\n");
+
+    // Collect all unique events across all profiles
+    let mut all_events: HashSet<&str> = HashSet::new();
+    for profile_events in config.profiles.values() {
+        for event_name in profile_events.keys() {
+            all_events.insert(event_name.as_str());
+        }
+    }
+
+    // Sort and display with profile membership
+    let mut events: Vec<_> = all_events.into_iter().collect();
+    events.sort();
+
+    for event in &events {
+        // Find which profiles have this event and what sound they map to
+        let mut mappings: Vec<String> = Vec::new();
+        for (profile_name, profile_events) in &config.profiles {
+            if let Some(mapping) = profile_events.get(*event) {
+                let marker = if profile_name == &current_profile { "●" } else { "○" };
+                mappings.push(format!("{}{} → {}", marker, profile_name, mapping.sound_name()));
+            }
+        }
+        mappings.sort();
+        println!("  {}", event);
+        for mapping in mappings {
+            println!("    {}", mapping);
+        }
+    }
+    println!("\n  {} events across {} profiles", events.len(), config.profiles.len());
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Semantic Rules
+    // ═══════════════════════════════════════════════════════════════════════════
+    if config.has_semantic_rules() {
+        println!("\n═══ Semantic Rules ═══\n");
+
+        // Workspace rules
+        let ws = &config.rules.workspace;
+        if ws.to_empty.is_some() || ws.to_obscured.is_some() || ws.to_populated.is_some() || !ws.class_rules.is_empty() {
+            println!("  Workspace:");
+            if let Some(ref m) = ws.to_empty {
+                println!("    empty → {}", m.sound_name());
+            }
+            if let Some(ref m) = ws.to_obscured {
+                println!("    obscured → {}", m.sound_name());
+            }
+            if let Some(ref m) = ws.to_populated {
+                println!("    populated → {}", m.sound_name());
+            }
+            let mut class_rules: Vec<_> = ws.class_rules.iter().collect();
+            class_rules.sort_by_key(|(k, _)| *k);
+            for (alias, mapping) in class_rules {
+                println!("    {} → {}", alias, mapping.sound_name());
+            }
+        }
+
+        // Window focus rules
+        let wf = &config.rules.window_focus;
+        if wf.default.is_some() || !wf.class_rules.is_empty() {
+            println!("  Window Focus:");
+            if let Some(ref m) = wf.default {
+                println!("    default → {}", m.sound_name());
+            }
+            if wf.suppress_same_class {
+                println!("    (suppress same class)");
+            }
+            if wf.suppress_same_alias {
+                println!("    (suppress same alias)");
+            }
+            let mut class_rules: Vec<_> = wf.class_rules.iter().collect();
+            class_rules.sort_by_key(|(k, _)| *k);
+            for (alias, mapping) in class_rules {
+                println!("    {} → {}", alias, mapping.sound_name());
+            }
+        }
+    }
+
+    println!("\n  Current profile: {}", current_profile);
+    Ok(())
+}
+
+/// Format FloatOrRange for display
+fn format_float_or_range(for_: &config::FloatOrRange) -> String {
+    match for_ {
+        config::FloatOrRange::Constant(v) => format!("{:.2}", v),
+        config::FloatOrRange::Range { min, max } => format!("{:.2}~{:.2}", min, max),
+    }
 }
