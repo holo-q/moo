@@ -41,7 +41,7 @@ dirs = "5"
 rand = "0.8"
 
 # Logging - via spaceship-std for centralized config
-spaceship-std = { version = "0.1", path = "../../Lib/spaceship-std" }
+spaceship-std = { version = "0.2", path = "../../Lib/spaceship-std" }
 tracing = "0.1"
 
 # Signal handling for SIGHUP reload

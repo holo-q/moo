@@ -16,7 +16,7 @@ use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::config::{Config, EventMapping, FloatOrRange, SoundDef};
 
@@ -152,16 +152,31 @@ impl PlaybackParams {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// Audio Engine - rodio output management
+// Audio Engine - rodio output management with automatic recovery
 // ═══════════════════════════════════════════════════════════════════════════════
+
+/// Consecutive sink creation failures before attempting engine recovery
+const FAILURE_THRESHOLD: u32 = 3;
+
+/// Minimum time between recovery attempts to prevent CPU spin
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Audio engine managing rodio output stream
 ///
 /// Keeps the output stream alive for the lifetime of the daemon.
 /// Sound playback is fire-and-forget via detached sinks.
+///
+/// When the underlying ALSA/PipeWire stream enters an error state (e.g., device
+/// removal, audio server restart), rodio's error callback floods stderr but
+/// doesn't notify us. We detect this by tracking consecutive Sink::try_new()
+/// failures and attempt to reinitialize the engine with backoff.
 pub struct AudioEngine {
     _stream: OutputStream,
     handle: OutputStreamHandle,
+    /// Consecutive sink creation failures (resets on success)
+    consecutive_failures: u32,
+    /// Last recovery attempt time (for cooldown)
+    last_recovery: Option<Instant>,
 }
 
 impl AudioEngine {
@@ -174,14 +189,53 @@ impl AudioEngine {
         Ok(AudioEngine {
             _stream: stream,
             handle,
+            consecutive_failures: 0,
+            last_recovery: None,
         })
+    }
+
+    /// Attempt to reinitialize the audio engine after stream failure
+    ///
+    /// Returns Ok(true) if recovery succeeded, Ok(false) if in cooldown,
+    /// Err if recovery failed.
+    fn try_recover(&mut self) -> Result<bool> {
+        // Respect cooldown to prevent CPU spin during device unavailability
+        if let Some(last) = self.last_recovery {
+            if last.elapsed() < RECOVERY_COOLDOWN {
+                return Ok(false);
+            }
+        }
+
+        self.last_recovery = Some(Instant::now());
+        warn!(
+            failures = self.consecutive_failures,
+            "Audio stream unhealthy, attempting recovery"
+        );
+
+        match OutputStream::try_default() {
+            Ok((stream, handle)) => {
+                // Success! Replace the dead stream
+                self._stream = stream;
+                self.handle = handle;
+                self.consecutive_failures = 0;
+                info!("Audio engine recovered");
+                Ok(true)
+            }
+            Err(e) => {
+                error!(error = %e, "Audio recovery failed - device may be unavailable");
+                Err(anyhow::anyhow!("Recovery failed: {}", e))
+            }
+        }
     }
 
     /// Play a sound with the given parameters
     ///
     /// This is fire-and-forget - playback continues in the background.
     /// Target latency: <3ms from call to audio output.
-    pub fn play(&self, sound: &SoundData, params: &PlaybackParams) -> Result<()> {
+    ///
+    /// If the underlying stream is unhealthy (detected via repeated sink failures),
+    /// attempts to recover the engine before returning an error.
+    pub fn play(&mut self, sound: &SoundData, params: &PlaybackParams) -> Result<()> {
         // Create decoder from in-memory bytes
         let cursor = Cursor::new(sound.bytes.as_ref().clone());
         let source = Decoder::new(BufReader::new(cursor))
@@ -192,28 +246,59 @@ impl AudioEngine {
             .amplify(params.volume)
             .speed(params.speed);
 
-        // Create sink and play
-        let sink = Sink::try_new(&self.handle)
-            .context("Failed to create audio sink")?;
-        sink.append(source);
-        sink.detach(); // Fire and forget
+        // Create sink - this is where we detect stream health
+        match Sink::try_new(&self.handle) {
+            Ok(sink) => {
+                sink.append(source);
+                sink.detach();
+                // Reset failure counter on success
+                if self.consecutive_failures > 0 {
+                    debug!(
+                        previous_failures = self.consecutive_failures,
+                        "Playback succeeded after failures"
+                    );
+                }
+                self.consecutive_failures = 0;
+                Ok(())
+            }
+            Err(e) => {
+                self.consecutive_failures += 1;
 
-        Ok(())
+                if self.consecutive_failures >= FAILURE_THRESHOLD {
+                    // Stream is likely dead - attempt recovery
+                    if let Ok(true) = self.try_recover() {
+                        // Retry play after recovery
+                        return self.play(sound, params);
+                    }
+                }
+
+                Err(anyhow::anyhow!("Sink creation failed: {}", e))
+            }
+        }
     }
 
     /// Play a sound file directly (for preview/debugging)
-    pub fn play_file(&self, path: &Path) -> Result<()> {
+    pub fn play_file(&mut self, path: &Path) -> Result<()> {
         let file = File::open(path)
             .with_context(|| format!("Failed to open: {}", path.display()))?;
         let source = Decoder::new(BufReader::new(file))
             .context("Failed to decode sound file")?;
 
-        let sink = Sink::try_new(&self.handle)
-            .context("Failed to create audio sink")?;
-        sink.append(source);
-        sink.detach();
-
-        Ok(())
+        match Sink::try_new(&self.handle) {
+            Ok(sink) => {
+                sink.append(source);
+                sink.detach();
+                self.consecutive_failures = 0;
+                Ok(())
+            }
+            Err(e) => {
+                self.consecutive_failures += 1;
+                if self.consecutive_failures >= FAILURE_THRESHOLD {
+                    let _ = self.try_recover();
+                }
+                Err(anyhow::anyhow!("Sink creation failed: {}", e))
+            }
+        }
     }
 }
 
@@ -264,74 +349,76 @@ impl SoundSystem {
     ///
     /// Returns Ok(true) if sound played, Ok(false) if skipped (unmapped or deduped)
     pub fn trigger(&mut self, event: &str) -> Result<bool> {
-        let profile = match self.config.current_profile() {
-            Some(p) => p,
-            None => {
-                warn!("No current profile configured");
-                return Ok(false);
-            }
-        };
-
-        let mapping = match profile.get(event) {
-            Some(m) => m,
-            None => {
-                // Check if user sent a sound name instead of an event name
-                if self.bank.get(event).is_some() {
-                    warn!(
-                        event = %event,
-                        "Event not mapped - but '{}' is a sound name. Use: moo raw {}",
-                        event, event
-                    );
-                } else {
-                    debug!(event = %event, "Event not mapped in current profile");
+        // Clone mapping and sound_name early to release borrow on self.config
+        // This is necessary because engine.play() needs &mut self
+        let (mapping, sound_name) = {
+            let profile = match self.config.current_profile() {
+                Some(p) => p,
+                None => {
+                    warn!("No current profile configured");
+                    return Ok(false);
                 }
-                return Ok(false);
+            };
+
+            match profile.get(event) {
+                Some(m) => (m.clone(), m.sound_name().to_string()),
+                None => {
+                    // Check if user sent a sound name instead of an event name
+                    if self.bank.get(event).is_some() {
+                        warn!(
+                            event = %event,
+                            "Event not mapped - but '{}' is a sound name. Use: moo raw {}",
+                            event, event
+                        );
+                    } else {
+                        debug!(event = %event, "Event not mapped in current profile");
+                    }
+                    return Ok(false);
+                }
             }
         };
-
-        let sound_name = mapping.sound_name();
 
         // Sound-level deduplication: suppress if same sound played within window
         let dedupe_ms = self.config.meta.dedupe_window_ms;
         if dedupe_ms > 0 {
             let now = Instant::now();
-            if let Some(last_played) = self.recent_sounds.get(sound_name) {
+            if let Some(last_played) = self.recent_sounds.get(&sound_name) {
                 if last_played.elapsed() < Duration::from_millis(dedupe_ms) {
                     debug!(event = %event, sound = %sound_name, "Suppressed (dedupe)");
                     return Ok(false);
                 }
             }
-            self.recent_sounds.insert(sound_name.to_string(), now);
+            self.recent_sounds.insert(sound_name.clone(), now);
         }
 
-        let sound = match self.bank.get(sound_name) {
-            Some(s) => s,
+        let sound = match self.bank.get(&sound_name) {
+            Some(s) => s.clone(),
             None => {
                 warn!(event = %event, sound = %sound_name, "Sound not found in bank");
                 return Ok(false);
             }
         };
 
-        let params = PlaybackParams::resolve(sound, Some(mapping));
+        let params = PlaybackParams::resolve(&sound, Some(&mapping));
         debug!(event = %event, sound = %sound_name, volume = %params.volume, speed = %params.speed, "Playing");
-        self.engine.play(sound, &params)?;
+        self.engine.play(&sound, &params)?;
 
         Ok(true)
     }
 
     /// Play a sound directly by name (bypasses profile mapping)
-    pub fn play_sound(&self, sound_name: &str) -> Result<bool> {
+    pub fn play_sound(&mut self, sound_name: &str) -> Result<bool> {
         let sound = match self.bank.get(sound_name) {
-            Some(s) => s,
+            Some(s) => s.clone(),
             None => {
                 warn!(sound = %sound_name, "Sound not found");
                 return Ok(false);
             }
         };
 
-        let params = PlaybackParams::resolve(sound, None);
+        let params = PlaybackParams::resolve(&sound, None);
         debug!(sound = %sound_name, volume = %params.volume, speed = %params.speed, "Playing raw");
-        self.engine.play(sound, &params)?;
+        self.engine.play(&sound, &params)?;
 
         Ok(true)
     }
