@@ -1,0 +1,14 @@
+# Ambient sound library for claude-fire
+# Format: name|url
+# Source: archive.org/details/relaxingsounds (CC0)
+
+rain-heavy|https://archive.org/download/relaxingsounds/Rain%201%20%28Heavy%29%2011h%20GentleThunder%2CWind.mp3
+rain-medium|https://archive.org/download/relaxingsounds/Rain%202%20%28Med.%2B%29%2010h%20LowGentleThunder%2C%20Downpour.mp3
+rain-light|https://archive.org/download/relaxingsounds/Rain%206%20%28Light%29%2010h%20on%20Tent%20Canvas%2C%28MediumGentle%29-no%20thunder.mp3
+wind-gentle|https://archive.org/download/relaxingsounds/Wind%201%208h%20%28or%20Rapids%29%20Gentle%2CLowPitch%2CBrownNoise.mp3
+wind-blizzard|https://archive.org/download/relaxingsounds/Wind%202%2010h%20Blizzard-Arctic%20Night.mp3
+fire-campfire|https://archive.org/download/relaxingsounds/FIRE%201%2010h%20CracklingCampfire%2CCrickets%2CRainOrRiver-Night.mp3
+fire-fireplace|https://archive.org/download/relaxingsounds/FIRE%202%203h%20Blazing%20Fireplace.mp3
+waves-beach|https://archive.org/download/relaxingsounds/Waves%201%2010h%20Beach-Sunset%20into%20Night.mp3
+forest-birds|https://archive.org/download/relaxingsounds/Nature%202%2010h%20ForestBirds-Day.mp3
+crickets-night|https://archive.org/download/relaxingsounds/Nature%203%2010h%20Crickets-Night.mp3
