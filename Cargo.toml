@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Sub-3ms audio feedback daemon for the Spaceship"
 authors = ["nuck"]
+license = "MIT"
+repository = "https://github.com/holo-q/moo"
+readme = "README.md"
 
 [[bin]]
 name = "moo"
@@ -41,7 +44,7 @@ dirs = "5"
 rand = "0.8"
 
 # Logging - via spaceship-std for centralized config
-spaceship-std = { version = "0.2", path = "../../Lib/spaceship-std" }
+spaceship-std = { version = "0.2", path = "../spaceship-std" }
 tracing = "0.1"
 
 # Signal handling for SIGHUP reload
